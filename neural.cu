@@ -46,6 +46,8 @@ typedef struct {
     float *d_fc2_output;                                  // [BATCH x OUTPUT_SIZE] (logits)
     float *d_grad_output;                                 // [BATCH x OUTPUT_SIZE] dLoss/dlogits
     float *d_grad_hidden;                                 // [BATCH x HIDDEN_SIZE] dLoss/dhidden
+    int *d_labels;                                        // [BATCH] class index per sample
+    float *d_loss;                                        // [1] running sum of cross-entropy loss
 } NeuralNetworkCUDA;
 
 // Host-side init helpers (same as neural.c) — fill on CPU, then copy to GPU
@@ -84,6 +86,8 @@ void initialize_neural_network(NeuralNetworkCUDA *nn) {
     CUDA_CHECK(cudaMalloc(&nn->d_fc2_output, BATCH_SIZE * OUTPUT_SIZE * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&nn->d_grad_output, BATCH_SIZE * OUTPUT_SIZE * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&nn->d_grad_hidden, BATCH_SIZE * HIDDEN_SIZE * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&nn->d_labels, BATCH_SIZE * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&nn->d_loss, sizeof(float)));
 
     initialize_random_weights(nn);
 }
@@ -128,6 +132,8 @@ void free_neural_network(NeuralNetworkCUDA *nn) {
     CUDA_CHECK(cudaFree(nn->d_fc2_output));
     CUDA_CHECK(cudaFree(nn->d_grad_output));
     CUDA_CHECK(cudaFree(nn->d_grad_hidden));
+    CUDA_CHECK(cudaFree(nn->d_labels));
+    CUDA_CHECK(cudaFree(nn->d_loss));
     CUBLAS_CHECK(cublasDestroy(nn->cublas_handle));
 }
 
@@ -191,6 +197,39 @@ __global__ void softmax_kernel(float *x, int batch_size, int size) {
             x[b * size + i] = fmaxf(x[b * size + i] / sum, 1e-7f); //
         }
     }
+}
+
+// Fused softmax + cross-entropy, one thread per sample.
+//   grad[b][i] = (softmax(logits[b])[i] - (i == labels[b])) / batch_size
+//   *loss     += -log softmax(logits[b])[labels[b]]
+// The loss uses log-softmax directly (logit - max - log(sum)) so it never
+// takes log of a tiny probability. *loss must be zeroed before the first launch.
+__global__ void softmax_cross_entropy_kernel(const float *logits,
+const int *labels, float *grad, float *loss, int batch_size, int size) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= batch_size) return;
+
+    const float *row = logits + b * size;
+    float *g = grad + b * size;
+
+    float max_val = row[0];
+    for (int i = 1; i < size; ++i) {
+        max_val = fmaxf(max_val, row[i]);
+    }
+
+    float sum = 0.0f;
+    for (int i = 0; i < size; ++i) {
+        g[i] = expf(row[i] - max_val);   // stash exp values in grad
+        sum += g[i];
+    }
+
+    int y = labels[b];
+    for (int i = 0; i < size; ++i) {
+        float p = g[i] / sum;
+        g[i] = (p - (i == y ? 1.0f : 0.0f)) / batch_size;
+    }
+
+    atomicAdd(loss, -(row[y] - max_val - logf(sum)));
 }
 
 void forward_pass_only(NeuralNetworkCUDA *nn, int batch_size) {
@@ -290,4 +329,135 @@ void update_weights_only(NeuralNetworkCUDA *nn, float lr) {
                            nn->d_bias2, 1));
 
     CUDA_CHECK(cudaDeviceSynchronize());
+}
+
+
+// Fills d_grad_output from the current logits and adds the batch loss into
+// d_loss. Labels for the batch must already be in d_labels.
+void compute_loss_and_grad(NeuralNetworkCUDA *nn, int batch_size) {
+    int threads = 32;
+    int blocks = (batch_size + threads - 1) / threads;
+    softmax_cross_entropy_kernel<<<blocks, threads>>>(nn->d_fc2_output,
+        nn->d_labels, nn->d_grad_output, nn->d_loss, batch_size, OUTPUT_SIZE);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+
+// Reads `count` rows of `row_size` elements from a raw binary file.
+void load_binary(const char *path, void *dst, size_t elem_size,
+size_t count) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "Could not open %s\n", path);
+        exit(EXIT_FAILURE);
+    }
+    size_t got = fread(dst, elem_size, count, f);
+    fclose(f);
+    if (got != count) {
+        fprintf(stderr, "%s: expected %zu elements, read %zu\n",
+                path, count, got);
+        exit(EXIT_FAILURE);
+    }
+}
+
+// Same normalization as pytorchsetup.py
+void normalize(float *x, size_t n) {
+    const float mean = 0.1307f, std = 0.3081f;
+    for (size_t i = 0; i < n; i++) {
+        x[i] = (x[i] - mean) / std;
+    }
+}
+
+
+// Runs the test set through the network and returns accuracy in [0, 1].
+float evaluate(NeuralNetworkCUDA *nn, const float *X, const int *y, int n) {
+    float h_logits[BATCH_SIZE * OUTPUT_SIZE];
+    int correct = 0;
+
+    for (int start = 0; start < n; start += BATCH_SIZE) {
+        int bs = (n - start < BATCH_SIZE) ? (n - start) : BATCH_SIZE;
+
+        CUDA_CHECK(cudaMemcpy(nn->d_input_batch, X + (size_t)start * INPUT_SIZE,
+            bs * INPUT_SIZE * sizeof(float), cudaMemcpyHostToDevice));
+        forward_pass_only(nn, bs);
+        CUDA_CHECK(cudaMemcpy(h_logits, nn->d_fc2_output,
+            bs * OUTPUT_SIZE * sizeof(float), cudaMemcpyDeviceToHost));
+
+        for (int b = 0; b < bs; b++) {
+            int pred = 0;
+            for (int i = 1; i < OUTPUT_SIZE; i++) {
+                if (h_logits[b * OUTPUT_SIZE + i] >
+                    h_logits[b * OUTPUT_SIZE + pred]) {
+                    pred = i;
+                }
+            }
+            if (pred == y[start + b]) correct++;
+        }
+    }
+    return (float)correct / n;
+}
+
+
+int main(void) {
+    srand(42);
+
+    float *X_train = (float *)malloc((size_t)TRAIN_SIZE * INPUT_SIZE * sizeof(float));
+    int   *y_train = (int *)malloc(TRAIN_SIZE * sizeof(int));
+    float *X_test  = (float *)malloc((size_t)TEST_SIZE * INPUT_SIZE * sizeof(float));
+    int   *y_test  = (int *)malloc(TEST_SIZE * sizeof(int));
+
+    // Files hold 60000 train / 10000 test rows; we read only the first N.
+    load_binary("data/X_train.bin", X_train, sizeof(float), (size_t)TRAIN_SIZE * INPUT_SIZE);
+    load_binary("data/y_train.bin", y_train, sizeof(int), TRAIN_SIZE);
+    load_binary("data/X_test.bin",  X_test,  sizeof(float), (size_t)TEST_SIZE * INPUT_SIZE);
+    load_binary("data/y_test.bin",  y_test,  sizeof(int), TEST_SIZE);
+    normalize(X_train, (size_t)TRAIN_SIZE * INPUT_SIZE);
+    normalize(X_test,  (size_t)TEST_SIZE * INPUT_SIZE);
+
+    NeuralNetworkCUDA nn;
+    initialize_neural_network(&nn);
+
+    cudaEvent_t t0, t1;
+    CUDA_CHECK(cudaEventCreate(&t0));
+    CUDA_CHECK(cudaEventCreate(&t1));
+
+    for (int epoch = 0; epoch < EPOCHS; epoch++) {
+        CUDA_CHECK(cudaMemset(nn.d_loss, 0, sizeof(float)));
+        CUDA_CHECK(cudaEventRecord(t0));
+
+        for (int start = 0; start < TRAIN_SIZE; start += BATCH_SIZE) {
+            int bs = (TRAIN_SIZE - start < BATCH_SIZE) ? (TRAIN_SIZE - start)
+                                                       : BATCH_SIZE;
+
+            CUDA_CHECK(cudaMemcpy(nn.d_input_batch,
+                X_train + (size_t)start * INPUT_SIZE,
+                bs * INPUT_SIZE * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(nn.d_labels, y_train + start,
+                bs * sizeof(int), cudaMemcpyHostToDevice));
+
+            forward_pass_only(&nn, bs);
+            compute_loss_and_grad(&nn, bs);
+            backward_pass_only(&nn, bs);
+            update_weights_only(&nn, LEARNING_RATE);
+        }
+
+        CUDA_CHECK(cudaEventRecord(t1));
+        CUDA_CHECK(cudaEventSynchronize(t1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, t0, t1));
+
+        float h_loss = 0.0f;
+        CUDA_CHECK(cudaMemcpy(&h_loss, nn.d_loss, sizeof(float),
+                              cudaMemcpyDeviceToHost));
+        float acc = evaluate(&nn, X_test, y_test, TEST_SIZE);
+
+        printf("Epoch %2d  loss %.4f  test acc %.2f%%  (%.0f ms)\n",
+               epoch + 1, h_loss / TRAIN_SIZE, acc * 100.0f, ms);
+    }
+
+    CUDA_CHECK(cudaEventDestroy(t0));
+    CUDA_CHECK(cudaEventDestroy(t1));
+    free_neural_network(&nn);
+    free(X_train); free(y_train); free(X_test); free(y_test);
+    return 0;
 }
