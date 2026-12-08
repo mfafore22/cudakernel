@@ -5,9 +5,17 @@ programming. Each kernel covers one common operation from deep learning
 workloads and is written in a simple, readable form rather than tuned for
 speed.
 
+## Layout
+
+| Folder | What's in it |
+| --- | --- |
+| `1_kernels/` | Standalone CUDA kernels, one operation per file |
+| `2_mlp/` | An MNIST MLP in NumPy, PyTorch, plain C and CUDA/cuBLAS |
+| `3_transformer/` | Transformer training and inference kernels with Python bindings (in progress) |
+
 ## Contents
 
-### CUDA kernels
+### CUDA kernels (`1_kernels/`)
 
 | File | Kernel | What it does |
 | --- | --- | --- |
@@ -38,7 +46,7 @@ The `.cu` files contain kernels only, with no `main` or host code. To run
 one, you need a small driver program that allocates device memory, copies
 the inputs over, launches the kernel and copies the result back.
 
-### PyTorch scripts
+### PyTorch scripts (`2_mlp/`)
 
 These scripts train a small MLP on MNIST as a baseline to compare the CUDA
 kernels against.
@@ -64,7 +72,7 @@ kernels against.
 To check that a kernel compiles:
 
 ```sh
-nvcc -c gemm.cu -o gemm.o
+nvcc -c 1_kernels/gemm.cu -o gemm.o
 ```
 
 On Windows, run this from the "x64 Native Tools Command Prompt for VS", or
@@ -85,7 +93,9 @@ output dimensions.
 
 ## Data
 
-`pytorchsetup.py` expects MNIST as raw binary files in a `data/` folder:
+`pytorchsetup.py` and `neural.cu` expect MNIST as raw binary files in a
+`data/` folder, relative to where you run them, so put it at `2_mlp/data/`
+and run from inside `2_mlp/`:
 
 | File | Type | Shape |
 | --- | --- | --- |
