@@ -42,3 +42,16 @@ class PytorchHead(nn.Module):
             float("-inf"),
         )
         return weights.softmax(dim=-1) @ v
+
+
+class PytorchMultiHeadAttention(nn.Module):
+    # Several attention heads side by side, joined and mixed by proj.
+    def __init__(self, num_heads, head_size):
+        super().__init__()
+        self.heads = nn.ModuleList([PytorchHead(head_size)
+                                    for _ in range(num_heads)])
+        self.proj = nn.Linear(head_size * num_heads, n_embd)
+
+    def forward(self, x):
+        out = torch.cat([h(x) for h in self.heads], dim=-1)
+        return self.proj(out)
