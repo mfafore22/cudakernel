@@ -33,13 +33,12 @@ class PytorchHead(nn.Module):
             block_size, block_size)))
 
     def forward(self, x):
-        B, T, C = x.shape
-        k = self.key(x)
         q = self.query(x)
+        k = self.key(x)
         v = self.value(x)
-        # How much each character attends to every other one.
-        wei = q @ k.transpose(-2, -1) * k.shape[-1] ** -0.5
-        # Hide future characters so the model can't see the answer.
-        wei = wei.masked_fill(self.mask[:T, :T] == 0, float('-inf'))
-        wei = torch.softmax(wei, dim=-1)
-        return wei @ v
+        weights = q @ k.transpose(-2, -1) * (k.size(-1) ** -0.5)
+        weights = weights.masked_fill(
+            self.mask[:weights.size(-2), :weights.size(-1)] == 0,
+            float("-inf"),
+        )
+        return weights.softmax(dim=-1) @ v
